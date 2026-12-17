@@ -8,12 +8,11 @@ account balances, whole-unit amounts, a fixed RandomX key, and fixed
 difficulty. It must not be used as an implementation of this draft or for
 valuable assets.
 
-The `consensus` Go package contains independently tested draft calculations
-for issuance, maturity, compact targets, proof-of-work checks, retargeting,
-RandomX key-block heights and Merkle roots. The prototype node does not import
-it. Completing this design requires precise
-wire formats, test vectors, independent review, a new testnet implementation,
-and security review before a mainnet launch.
+The `consensus` Go package contains draft calculations, proposed header and
+ordinary-transaction encodings, and a standalone UTXO/signature/contract
+validator. The prototype node does not import it. Completing this design
+requires the rest of the wire format, test vectors, independent review, a new
+testnet implementation, and security review before a mainnet launch.
 
 ## Money and issuance
 
@@ -110,8 +109,8 @@ and security review before a mainnet launch.
 - Each input's signature commits to the transaction's inputs and outputs,
   the particular input, the spent output amounts and conditions, and the
   network genesis identifier. Signatures are excluded from their own signing
-  preimage. Only one signature mode is allowed. The exact encoding and domain
-  separation remain to be specified.
+  preimage. Only one signature mode is allowed. The proposed encoding and
+  domain separation are described below.
 - Transaction IDs are double-SHA-256 of complete canonical signed transaction
   bytes. A new transaction must not overwrite an existing transaction ID with
   unspent outputs. Version fields are required for blocks and transactions;
@@ -126,6 +125,74 @@ invalid public keys. Addresses are a wallet convention, not a new output type.
 Fixed-size keys, hashlocks, secrets, the signed retention field, and coinbase
 messages can still carry arbitrary data; eliminating a general data field
 does not make the chain incapable of storing arbitrary information.
+
+## Proposed binary formats
+
+These are **draft testnet proposals**, not finalized mainnet rules. Hashes
+below are the raw 32 output bytes of the hash functions, not reversed for
+display. Integers are unsigned little-endian. Variable counts use canonical
+Bitcoin CompactSize encoding: a one-byte value below 253, or prefix `fd`, `fe`
+or `ff` followed by a 16-, 32- or 64-bit little-endian value respectively,
+using the shortest form. Unknown types, noncanonical counts, truncation,
+trailing bytes and transactions exceeding 100,000 bytes are rejected.
+
+The proposed **84-byte header** is:
+
+| Field | Bytes |
+|---|---:|
+| Version (`1`) | 4 |
+| Previous RandomX block hash | 32 |
+| Transaction Merkle root | 32 |
+| Unix timestamp | 8 |
+| Compact target | 4 |
+| Nonce | 4 |
+
+The genesis RandomX key is double-SHA-256 of these 84 bytes with the nonce
+set to zero. If any other field changes, including a Merkle root changed by a
+coinbase extra nonce, the key must be recomputed.
+
+A proposed **non-coinbase transaction** is encoded in this order:
+
+| Field | Encoding |
+|---|---|
+| Version | 4 bytes, value `1` |
+| Requested retention | 8 bytes, seconds; zero means indefinite |
+| Input count | CompactSize, positive |
+| Each input | previous transaction ID (32), output index (4), spend mode (1), optional secret, signature (64) |
+| Output count | CompactSize, one or two |
+| Each output | value (16), type (1), recipient public key (32), optional contract fields |
+
+Input modes are `0` for a payment spend, `1` for a claim, and `2` for a
+refund. Only a claim includes a secret, exactly 32 bytes between its mode
+and signature. Output type `0` is a payment with no extra fields. Type `1`
+is a hashlocked contract with a 32-byte refund public key, 32-byte SHA-256
+hashlock and 8-byte refund height following the recipient public key.
+The second output, when present, must be a payment. Values are 16-byte
+little-endian smallest-unit amounts; zero and values above the cap are invalid.
+The transaction ID is double-SHA-256 of the entire encoding above, including
+all signatures and secrets.
+
+For input index `i`, the proposed signature message is:
+
+```text
+genesis_hash[32] || uint32_le(i) || unsigned_transaction || spent_outputs
+```
+
+`unsigned_transaction` is encoded exactly as above but omits every input's
+64-byte signature. It still includes all modes and claim secrets.
+`spent_outputs` concatenates the canonical output encoding of **every** input's
+resolved UTXO, in input order. The signer and validator must obtain those
+outputs from the intended chain, not trust unverified data. The 32-byte digest
+signed with BIP-340 is
+`SHA256(SHA256(tag) || SHA256(tag) || message)`, where the UTF-8 tag is
+`Rock/txsig/v1`. Each input has one 64-byte signature; its index and the
+network's actual genesis hash provide separation. Signature bytes are omitted
+from the message, so signers may produce signatures in any order.
+
+This transaction-ID scheme includes signatures, so a different valid
+signature changes the ID. Participants must refer to the **confirmed** lock
+transaction and output when negotiating a swap; fee replacement or a changed
+signature can invalidate references to an unconfirmed transaction.
 
 ## Local node and mining policy
 
@@ -163,11 +230,10 @@ These policies do not change block validity:
 The following are not yet specified and must be resolved before compatible
 nodes can be implemented or the testnet reset:
 
-- Exact block header, transaction, input/output, coinbase, and signature
-  preimage byte layouts; field widths, type tags, version values, domain tags,
-  transaction counts, and byte order for hashes. Integers are intended to be
-  little-endian and variable counts/lengths to use canonical CompactSize.
-  Reject noncanonical forms and trailing bytes.
+- Review the proposed header, non-coinbase transaction and signature byte
+  layouts above against independent implementations and test vectors. Specify
+  the block envelope and coinbase transaction byte layouts; enforce their
+  canonical encodings, counts, versions and trailing-byte rules.
 - The exact genesis header fields, zero-nonce key preimage and coinbase
   headline bytes; their final values and mainnet genesis hash remain unset.
   Specify how changing the genesis extra nonce affects key derivation and
@@ -175,9 +241,9 @@ nodes can be implemented or the testnet reset:
 - The exact retarget boundary at genesis and the treatment of timestamp
   windows shorter than 11 blocks, along with target, cumulative-work and
   chain-reorganization test vectors.
-- A complete signed transaction digest including all input UTXO data and exact
-  output and witness rules, including fee replacement recognition and
-  rounding. The signing algorithm and encoding require independent review.
+- Exact coinbase, block and transaction state-transition rules, including fee
+  replacement recognition and rounding. The proposed signing algorithm,
+  encoding and transaction validator require independent review.
 - The exact serialized testnet genesis and compact target near 1,000 expected
   hashes per block. Testnet has a distinct genesis and identity; otherwise it
   is intended to follow mainnet's rules.
