@@ -4,6 +4,9 @@ Rock is a deliberately small, experimental cryptocurrency testnet. It uses
 RandomX proof of work and secp256k1 signatures. It is not audited, has no value,
 and must not be used for real funds or presented as a production network.
 
+The owner's proposed future mainnet rules are recorded separately in
+[`CONSENSUS.md`](CONSENSUS.md). They are **not implemented** by this v2 node.
+
 ## Build
 
 Install Go 1.23+, a C/C++ compiler, CMake, and the official
