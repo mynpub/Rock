@@ -1,5 +1,5 @@
-// Package consensus implements draft Rock consensus calculations.
-// It is not connected to the existing experimental testnet node.
+// Package consensus implements draft Rock consensus rules for the separate
+// experimental UTXO testnet. The older v2 prototype does not use this package.
 package consensus
 
 import (

@@ -1,18 +1,19 @@
 # Rock consensus: design draft
 
-**Status: not implemented by the current node, not launch-ready, and not a
-complete interoperable specification.** This draft records the intended
-mainnet rules and local policy discussed with the project owner. The existing
-v2 prototype uses different consensus rules, including ECDSA signatures,
-account balances, whole-unit amounts, a fixed RandomX key, and fixed
-difficulty. It must not be used as an implementation of this draft or for
-valuable assets.
+**Status: experimental, incomplete, unaudited, and not launch-ready.**
+This draft records intended mainnet rules and local policy discussed with the
+project owner. The existing v2 prototype uses different consensus rules,
+including ECDSA signatures, account balances, whole-unit amounts, a fixed
+RandomX key, and fixed difficulty. It must not be used as an implementation of
+this draft or for valuable assets.
 
 The `consensus` Go package contains draft calculations, proposed header and
-ordinary-transaction encodings, and a standalone UTXO/signature/contract
-validator. The prototype node does not import it. Completing this design
-requires the rest of the wire format, test vectors, independent review, a new
-testnet implementation, and security review before a mainnet launch.
+ordinary-transaction encodings, and a standalone block/UTXO validator. The
+separate `cmd/rock-testnet` program connects this draft to a fixed testnet
+genesis, persistent chain, mining and peer synchronization. It does not yet
+accept or relay transactions and is not a functional swap network. Completing
+this design requires the missing wallet and transaction functionality,
+test vectors, independent review, and security review before a mainnet launch.
 
 ## Money and issuance
 
@@ -151,6 +152,21 @@ The genesis RandomX key is double-SHA-256 of these 84 bytes with the nonce
 set to zero. If any other field changes, including a Merkle root changed by a
 coinbase extra nonce, the key must be recomputed.
 
+The draft **coinbase** encoding is: version (`1`, 4 bytes), CompactSize data
+length, data bytes, CompactSize output count, and that many canonical payment
+outputs. The data begins with the minimally encoded block-height script push
+(`OP_0`, `OP_1`–`OP_16`, or a minimal positive script number), followed by
+optional miner bytes. The entire data is 1–80 bytes. A coinbase ID is the
+double-SHA-256 of this encoding.
+
+The draft **block envelope** is the 84-byte header, CompactSize transaction
+count including the coinbase, CompactSize coinbase byte length, encoded
+coinbase, then for each ordinary transaction a CompactSize byte length and its
+encoded transaction. Lengths and prefixes count toward the 100,000-byte block
+limit. The first 2,016-header retarget window includes genesis, and the first
+adjustment is at height 2,016. If fewer than 11 ancestor timestamps exist,
+the median is the sorted element at index `count/2`.
+
 A proposed **non-coinbase transaction** is encoded in this order:
 
 | Field | Encoding |
@@ -230,23 +246,22 @@ These policies do not change block validity:
 The following are not yet specified and must be resolved before compatible
 nodes can be implemented or the testnet reset:
 
-- Review the proposed header, non-coinbase transaction and signature byte
-  layouts above against independent implementations and test vectors. Specify
-  the block envelope and coinbase transaction byte layouts; enforce their
-  canonical encodings, counts, versions and trailing-byte rules.
+- Review the proposed header, block, coinbase, non-coinbase transaction and
+  signature byte layouts above against independent implementations and test
+  vectors.
 - The exact genesis header fields, zero-nonce key preimage and coinbase
   headline bytes; their final values and mainnet genesis hash remain unset.
   Specify how changing the genesis extra nonce affects key derivation and
   provide full genesis and RandomX key-transition vectors.
-- The exact retarget boundary at genesis and the treatment of timestamp
-  windows shorter than 11 blocks, along with target, cumulative-work and
-  chain-reorganization test vectors.
+- Independent target, cumulative-work and chain-reorganization test vectors.
 - Exact coinbase, block and transaction state-transition rules, including fee
   replacement recognition and rounding. The proposed signing algorithm,
   encoding and transaction validator require independent review.
-- The exact serialized testnet genesis and compact target near 1,000 expected
-  hashes per block. Testnet has a distinct genesis and identity; otherwise it
-  is intended to follow mainnet's rules.
+- Independent verification of the draft testnet genesis: coinbase data is
+  `00 || "Rock draft testnet 2026"`, timestamp 1797465600, compact target
+  `0x1f418937`, nonce 143, and raw RandomX hash
+  `9c6f6db919349f7c238330eac426ca56d3deca10fa620995690511b2c9290a00`.
+  This testnet has a distinct genesis and identity.
 - Networking, peer discovery, transaction relay, mining protocol, wallet
   recovery, crash safety, limits, and software upgrade activation. The current
   prototype does not implement these proposed mainnet rules.

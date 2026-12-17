@@ -7,6 +7,12 @@ and must not be used for real funds or presented as a production network.
 The owner's proposed future mainnet rules are recorded separately in
 [`CONSENSUS.md`](CONSENSUS.md). They are **not implemented** by this v2 node.
 
+A separate, incomplete draft-consensus testnet node can be built with
+`go build -o rock-draft ./cmd/rock-testnet` using the RandomX build flags
+below. It validates and synchronizes its own chain and can mine empty blocks,
+but **cannot yet submit payments or swaps**. It listens only on loopback and
+must not be used for real assets. Run `./rock-draft -help` for its options.
+
 ## Build
 
 Install Go 1.23+, a C/C++ compiler, CMake, and the official
