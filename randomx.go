@@ -13,7 +13,7 @@ import (
 	"unsafe"
 )
 
-const randomXSeed = "rock-testnet-v1"
+const randomXSeed = "rock-testnet-v2"
 
 type RandomX struct {
 	mu    sync.Mutex

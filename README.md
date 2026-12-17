@@ -64,3 +64,74 @@ Nodes synchronize chains by polling configured peers. Transactions must be
 submitted to a node that is mining. The node exposes read-only `GET /status`
 and `GET /chain`, and `POST /transactions` for signed transfers. Do not expose
 these unauthenticated testnet endpoints to untrusted networks.
+
+## Atomic-swap test contracts
+
+This version resets the testnet to v2. Old chain files and v1 nodes are
+incompatible; use new chain files on every node. The fixed, very easy proof of
+work makes this network insecure. **Do not swap against valuable assets.**
+
+Rock supports transfers and one contract type only: a SHA-256 hashlock with an
+absolute Rock block-height deadline. Locking debits the sender. Before the
+deadline, only the recipient can claim with a 32-byte preimage; starting at the
+deadline, only the sender can refund. Both actions require the owner's signature
+and consume the contract. Contract fields and the revealed preimage are public.
+There is no general scripting or arbitrary-data field. Transaction fields have
+fixed meanings and lengths; unknown fields are rejected on submission. Keys,
+addresses, signatures, nonces, and hash preimages can nevertheless encode data.
+
+To experiment, use two wallets on a fresh v2 node and fund the sender. The
+initiator generates a secret locally and shares only its printed hash with the
+counterparty:
+
+```sh
+umask 077
+./rock secret > secret.txt
+./rock lock --key miner.json --to RECIPIENT_ADDRESS --amount 1 \
+  --hash PRINTED_SHA256_HASH --expiry REFUND_HEIGHT
+```
+
+`--expiry` is an absolute **Rock** block height, greater than the height of the
+block containing the lock. Save the printed contract ID. The lock must be mined
+and confirmed; CLI acceptance only means it entered the node's memory pool.
+Inspect `/chain` to check the lock, its ID's signed fields, and confirmations.
+The recipient can then claim before expiry:
+
+```sh
+./rock claim --key recipient.json --contract CONTRACT_ID < secret.txt
+```
+
+Alternatively, if unclaimed, the sender may refund once the next block height
+is at least the expiry:
+
+```sh
+./rock refund --key miner.json --contract CONTRACT_ID
+```
+
+The contract ID is the lowercase SHA-256 digest of the UTF-8 bytes of the
+compact JSON signing payload, in this exact field order, with no trailing
+newline (substitute the lock's values):
+
+```json
+{"network":"rock-testnet-genesis-v2","type":"lock","from":"SENDER_ADDRESS","to":"RECIPIENT_ADDRESS","amount":1,"nonce":1,"hashlock":"SHA256_HASH","expiry":100}
+```
+
+The sender's nonce and expiry are unsigned decimal integers; the amount is a
+positive integer. The public key and signature are not part of this ID.
+The signature is a compact, compressed secp256k1 signature of this digest.
+Independently verify the signature, lock fields, ID, and sufficient
+confirmations before relying on a contract.
+
+For a cross-chain swap the parties must negotiate and independently inspect a
+compatible SHA-256 contract on the other chain using the **same 32-byte
+preimage**. Typically the secret owner locks Rock with a longer deadline, waits
+for the other party's shorter-lived contract to confirm, and claims that
+contract; the other party learns the revealed preimage from that chain and
+claims Rock. Allow a substantial safety margin for both chains' block rates,
+confirmations, reorganizations, and network delays. The CLI does not create,
+inspect, or monitor the other chain; this is a manual protocol, not an automated
+swap. Never reveal the secret until the counterparty's correct contract is
+confirmed. Submitting a claim reveals it immediately to the node, even before
+confirmation. Pending transactions are not persistent or relayed, and the CLI
+expects earlier transactions from the same sender to confirm before another is
+submitted. Node responses are not independently validated by the CLI.

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,23 +26,48 @@ import (
 
 const (
 	blockReward = int64(50)
-	genesisHash = "rock-testnet-genesis-v1"
+	genesisHash = "rock-testnet-genesis-v2"
 )
 
 type Transaction struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Amount int64  `json:"amount"`
-	Nonce  uint64 `json:"nonce"`
-	PubKey string `json:"pubkey"`
-	Sig    string `json:"sig"`
+	Type     string `json:"type,omitempty"`
+	From     string `json:"from"`
+	To       string `json:"to,omitempty"`
+	Amount   int64  `json:"amount,omitempty"`
+	Nonce    uint64 `json:"nonce"`
+	Hashlock string `json:"hashlock,omitempty"`
+	Expiry   uint64 `json:"expiry,omitempty"`
+	Contract string `json:"contract,omitempty"`
+	Secret   string `json:"secret,omitempty"`
+	PubKey   string `json:"pubkey"`
+	Sig      string `json:"sig"`
 }
 
 type txPayload struct {
-	From   string `json:"from"`
-	To     string `json:"to"`
-	Amount int64  `json:"amount"`
-	Nonce  uint64 `json:"nonce"`
+	Network  string `json:"network"`
+	Type     string `json:"type,omitempty"`
+	From     string `json:"from"`
+	To       string `json:"to,omitempty"`
+	Amount   int64  `json:"amount,omitempty"`
+	Nonce    uint64 `json:"nonce"`
+	Hashlock string `json:"hashlock,omitempty"`
+	Expiry   uint64 `json:"expiry,omitempty"`
+	Contract string `json:"contract,omitempty"`
+	Secret   string `json:"secret,omitempty"`
+}
+
+type Contract struct {
+	From     string
+	To       string
+	Amount   int64
+	Hashlock string
+	Expiry   uint64
+}
+
+type State struct {
+	balances  map[string]*big.Int
+	nonces    map[string]uint64
+	contracts map[string]Contract
 }
 
 type Block struct {
@@ -87,6 +113,10 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "send":
 		err = send(os.Args[2:])
+	case "lock", "claim", "refund":
+		err = swap(os.Args[1], os.Args[2:])
+	case "secret":
+		err = newSecret(os.Args[2:])
 	case "node":
 		err = runNode(os.Args[2:])
 	default:
@@ -99,7 +129,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: rock {keygen|send|node} [flags]")
+	fmt.Fprintln(os.Stderr, "usage: rock {keygen|send|secret|lock|claim|refund|node} [flags]")
 }
 
 func keygen(args []string) error {
@@ -132,8 +162,69 @@ func send(args []string) error {
 	if !validAddress(*to) || *amount <= 0 {
 		return errors.New("provide a valid -to address and positive -amount")
 	}
+	return submit(*keyPath, *nodeURL, Transaction{To: *to, Amount: *amount})
+}
+
+func newSecret(args []string) error {
+	flags := flag.NewFlagSet("secret", flag.ContinueOnError)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("secret takes no arguments")
+	}
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return err
+	}
+	hash := sha256.Sum256(secret[:])
+	fmt.Fprintf(os.Stderr, "SHA-256 hashlock: %x\nKeep the secret private until claiming.\n", hash)
+	fmt.Printf("%x\n", secret)
+	return nil
+}
+
+func swap(kind string, args []string) error {
+	flags := flag.NewFlagSet(kind, flag.ContinueOnError)
+	keyPath := flags.String("key", "rock-key.json", "wallet file")
+	nodeURL := flags.String("node", "http://127.0.0.1:8080", "node URL")
+	var tx Transaction
+	tx.Type = kind
+	switch kind {
+	case "lock":
+		flags.StringVar(&tx.To, "to", "", "recipient address")
+		flags.Int64Var(&tx.Amount, "amount", 0, "whole ROCK units")
+		flags.StringVar(&tx.Hashlock, "hash", "", "32-byte SHA-256 hashlock in lowercase hex")
+		flags.Uint64Var(&tx.Expiry, "expiry", 0, "refund block height")
+	case "claim":
+		flags.StringVar(&tx.Contract, "contract", "", "contract ID")
+	case "refund":
+		flags.StringVar(&tx.Contract, "contract", "", "contract ID")
+	}
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	if kind == "claim" {
+		input, err := io.ReadAll(io.LimitReader(os.Stdin, 66))
+		if err != nil {
+			return err
+		}
+		if len(input) > 65 {
+			return errors.New("secret must be exactly 64 lowercase hex characters")
+		}
+		tx.Secret = strings.TrimSuffix(string(input), "\n")
+	}
+	if err := validateFields(tx, false); err != nil {
+		return err
+	}
+	return submit(*keyPath, *nodeURL, tx)
+}
+
+func submit(keyPath, nodeURL string, tx Transaction) error {
 	var w wallet
-	if err := readJSON(*keyPath, &w); err != nil {
+	if err := readJSON(keyPath, &w); err != nil {
 		return err
 	}
 	raw, err := hex.DecodeString(w.PrivateKey)
@@ -145,9 +236,12 @@ func send(args []string) error {
 		return errors.New("wallet has an invalid private key")
 	}
 	defer key.Zero()
-	chain, err := fetchChain(strings.TrimRight(*nodeURL, "/"))
+	chain, err := fetchChain(strings.TrimRight(nodeURL, "/"))
 	if err != nil {
 		return err
+	}
+	if len(chain) == 0 || chain[0].Hash != genesisHash {
+		return errors.New("node is not on Rock testnet v2")
 	}
 	from := address(key.PubKey().SerializeCompressed())
 	var nonce uint64
@@ -158,7 +252,9 @@ func send(args []string) error {
 			}
 		}
 	}
-	tx, err := signTransaction(key, from, *to, *amount, nonce+1)
+	tx.From = from
+	tx.Nonce = nonce + 1
+	tx, err = signTransaction(key, tx)
 	if err != nil {
 		return err
 	}
@@ -167,7 +263,7 @@ func send(args []string) error {
 		return err
 	}
 	client := http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Post(strings.TrimRight(*nodeURL, "/")+"/transactions", "application/json", bytes.NewReader(body))
+	resp, err := client.Post(strings.TrimRight(nodeURL, "/")+"/transactions", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -176,7 +272,15 @@ func send(args []string) error {
 		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("node rejected transaction: %s", strings.TrimSpace(string(message)))
 	}
-	fmt.Println("transaction accepted")
+	if tx.Type == "lock" {
+		id, err := contractID(tx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("contract ID: %s\n", id)
+	} else {
+		fmt.Println("transaction accepted")
+	}
 	return nil
 }
 
@@ -224,16 +328,24 @@ func address(pub []byte) string {
 }
 
 func validAddress(value string) bool {
+	return validHash(value)
+}
+
+func validHash(value string) bool {
 	raw, err := hex.DecodeString(value)
 	return err == nil && len(raw) == sha256.Size && hex.EncodeToString(raw) == value
 }
 
 func payload(tx Transaction) ([]byte, error) {
-	return json.Marshal(txPayload{From: tx.From, To: tx.To, Amount: tx.Amount, Nonce: tx.Nonce})
+	return json.Marshal(txPayload{
+		Network: genesisHash, Type: tx.Type, From: tx.From, To: tx.To,
+		Amount: tx.Amount, Nonce: tx.Nonce, Hashlock: tx.Hashlock, Expiry: tx.Expiry,
+		Contract: tx.Contract, Secret: tx.Secret,
+	})
 }
 
-func signTransaction(key *secp256k1.PrivateKey, from, to string, amount int64, nonce uint64) (Transaction, error) {
-	tx := Transaction{From: from, To: to, Amount: amount, Nonce: nonce, PubKey: hex.EncodeToString(key.PubKey().SerializeCompressed())}
+func signTransaction(key *secp256k1.PrivateKey, tx Transaction) (Transaction, error) {
+	tx.PubKey = hex.EncodeToString(key.PubKey().SerializeCompressed())
 	data, err := payload(tx)
 	if err != nil {
 		return tx, err
@@ -243,9 +355,49 @@ func signTransaction(key *secp256k1.PrivateKey, from, to string, amount int64, n
 	return tx, nil
 }
 
-func verifyTransaction(tx Transaction) error {
-	if !validAddress(tx.From) || !validAddress(tx.To) || tx.Amount <= 0 || tx.Nonce == 0 {
+func validateFields(tx Transaction, signed bool) error {
+	if signed && (!validAddress(tx.From) || tx.Nonce == 0) {
 		return errors.New("invalid transaction fields")
+	}
+	switch tx.Type {
+	case "":
+		if !validAddress(tx.To) || tx.Amount <= 0 || tx.Hashlock != "" ||
+			tx.Expiry != 0 || tx.Contract != "" || tx.Secret != "" {
+			return errors.New("invalid transfer fields")
+		}
+	case "lock":
+		if !validAddress(tx.To) || tx.Amount <= 0 || !validHash(tx.Hashlock) ||
+			tx.Expiry == 0 || tx.Contract != "" || tx.Secret != "" {
+			return errors.New("invalid lock fields")
+		}
+	case "claim":
+		if !validHash(tx.Contract) || !validHash(tx.Secret) || tx.To != "" ||
+			tx.Amount != 0 || tx.Hashlock != "" || tx.Expiry != 0 {
+			return errors.New("invalid claim fields")
+		}
+	case "refund":
+		if !validHash(tx.Contract) || tx.Secret != "" || tx.To != "" ||
+			tx.Amount != 0 || tx.Hashlock != "" || tx.Expiry != 0 {
+			return errors.New("invalid refund fields")
+		}
+	default:
+		return errors.New("unknown transaction type")
+	}
+	return nil
+}
+
+func contractID(tx Transaction) (string, error) {
+	data, err := payload(tx)
+	if err != nil {
+		return "", err
+	}
+	id := sha256.Sum256(data)
+	return hex.EncodeToString(id[:]), nil
+}
+
+func verifyTransaction(tx Transaction) error {
+	if err := validateFields(tx, true); err != nil {
+		return err
 	}
 	pub, err := hex.DecodeString(tx.PubKey)
 	if err != nil || hex.EncodeToString(pub) != tx.PubKey {
@@ -256,8 +408,13 @@ func verifyTransaction(tx Transaction) error {
 		return errors.New("public key does not match sender")
 	}
 	sig, err := hex.DecodeString(tx.Sig)
-	if err != nil || hex.EncodeToString(sig) != tx.Sig {
+	if err != nil || len(sig) != 65 || hex.EncodeToString(sig) != tx.Sig {
 		return errors.New("invalid signature")
+	}
+	var r, s secp256k1.ModNScalar
+	if sig[0] < 31 || sig[0] > 34 || r.SetByteSlice(sig[1:33]) || r.IsZero() ||
+		s.SetByteSlice(sig[33:]) || s.IsZero() || s.IsOverHalfOrder() {
+		return errors.New("noncanonical signature")
 	}
 	data, err := payload(tx)
 	if err != nil {
@@ -284,8 +441,7 @@ func (n *Node) validateChain(chain []Block) error {
 		len(chain[0].Transactions) != 0 || chain[0].Hash != genesisHash {
 		return errors.New("invalid genesis block")
 	}
-	balances := make(map[string]int64)
-	nonces := make(map[string]uint64)
+	state := newState()
 	for i := 1; i < len(chain); i++ {
 		block, previous := chain[i], chain[i-1]
 		if block.Height != i || block.PreviousHash != previous.Hash || !validAddress(block.Miner) ||
@@ -301,39 +457,89 @@ func (n *Node) validateChain(chain []Block) error {
 			return fmt.Errorf("invalid proof of work at height %d", i)
 		}
 		for _, tx := range block.Transactions {
-			if err := applyTransaction(balances, nonces, tx); err != nil {
+			if err := state.apply(tx, uint64(i)); err != nil {
 				return fmt.Errorf("invalid transaction at height %d: %w", i, err)
 			}
 		}
-		if err := credit(balances, block.Miner, blockReward); err != nil {
-			return fmt.Errorf("invalid reward at height %d: %w", i, err)
-		}
+		state.credit(block.Miner, blockReward)
 	}
 	return nil
 }
 
-func applyTransaction(balances map[string]int64, nonces map[string]uint64, tx Transaction) error {
+func newState() *State {
+	return &State{
+		balances: make(map[string]*big.Int), nonces: make(map[string]uint64),
+		contracts: make(map[string]Contract),
+	}
+}
+
+func (s *State) apply(tx Transaction, height uint64) error {
 	if err := verifyTransaction(tx); err != nil {
 		return err
 	}
-	if tx.Nonce != nonces[tx.From]+1 || balances[tx.From] < tx.Amount {
-		return errors.New("insufficient balance or incorrect nonce")
+	if s.nonces[tx.From] == math.MaxUint64 || tx.Nonce != s.nonces[tx.From]+1 {
+		return errors.New("incorrect nonce")
 	}
-	if balances[tx.To] > math.MaxInt64-tx.Amount {
-		return errors.New("balance overflow")
+	switch tx.Type {
+	case "", "lock":
+		if s.balance(tx.From).Cmp(big.NewInt(tx.Amount)) < 0 {
+			return errors.New("insufficient balance")
+		}
+		if tx.Type == "" {
+			if tx.From != tx.To {
+				s.balance(tx.From).Sub(s.balance(tx.From), big.NewInt(tx.Amount))
+				s.credit(tx.To, tx.Amount)
+			}
+		} else {
+			if tx.Expiry <= height {
+				return errors.New("lock expiry must be after the containing block")
+			}
+			id, err := contractID(tx)
+			if err != nil {
+				return err
+			}
+			if _, exists := s.contracts[id]; exists {
+				return errors.New("contract already exists")
+			}
+			s.balance(tx.From).Sub(s.balance(tx.From), big.NewInt(tx.Amount))
+			s.contracts[id] = Contract{
+				From: tx.From, To: tx.To, Amount: tx.Amount,
+				Hashlock: tx.Hashlock, Expiry: tx.Expiry,
+			}
+		}
+	case "claim", "refund":
+		contract, exists := s.contracts[tx.Contract]
+		if !exists {
+			return errors.New("contract not found or already spent")
+		}
+		if tx.Type == "claim" {
+			if tx.From != contract.To || height >= contract.Expiry {
+				return errors.New("claim not authorized or contract expired")
+			}
+			secret, _ := hex.DecodeString(tx.Secret)
+			hash := sha256.Sum256(secret)
+			if hex.EncodeToString(hash[:]) != contract.Hashlock {
+				return errors.New("secret does not match hashlock")
+			}
+		} else if tx.From != contract.From || height < contract.Expiry {
+			return errors.New("refund not authorized or contract not expired")
+		}
+		s.credit(tx.From, contract.Amount)
+		delete(s.contracts, tx.Contract)
 	}
-	balances[tx.From] -= tx.Amount
-	balances[tx.To] += tx.Amount
-	nonces[tx.From] = tx.Nonce
+	s.nonces[tx.From] = tx.Nonce
 	return nil
 }
 
-func credit(balances map[string]int64, address string, amount int64) error {
-	if balances[address] > math.MaxInt64-amount {
-		return errors.New("balance overflow")
+func (s *State) balance(address string) *big.Int {
+	if s.balances[address] == nil {
+		s.balances[address] = new(big.Int)
 	}
-	balances[address] += amount
-	return nil
+	return s.balances[address]
+}
+
+func (s *State) credit(address string, amount int64) {
+	s.balance(address).Add(s.balance(address), big.NewInt(amount))
 }
 
 func (n *Node) load() error {
@@ -429,25 +635,31 @@ func (n *Node) submitTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var tx Transaction
-	if err := json.NewDecoder(r.Body).Decode(&tx); err != nil {
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&tx); err != nil {
 		http.Error(w, "invalid transaction: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		http.Error(w, "invalid trailing transaction data", http.StatusBadRequest)
+		return
+	}
 	n.mu.Lock()
-	balances, nonces, err := n.state()
+	state, err := stateForChain(n.chain)
 	if err != nil {
 		n.mu.Unlock()
 		http.Error(w, "node has invalid chain state", http.StatusInternalServerError)
 		return
 	}
 	for _, pending := range n.pool {
-		if err := applyTransaction(balances, nonces, pending); err != nil {
+		if err := state.apply(pending, uint64(len(n.chain))); err != nil {
 			n.mu.Unlock()
 			http.Error(w, "node has invalid pending transaction", http.StatusInternalServerError)
 			return
 		}
 	}
-	if err := applyTransaction(balances, nonces, tx); err != nil {
+	if err := state.apply(tx, uint64(len(n.chain))); err != nil {
 		n.mu.Unlock()
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -457,34 +669,27 @@ func (n *Node) submitTransaction(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func (n *Node) state() (map[string]int64, map[string]uint64, error) {
-	return stateForChain(n.chain)
-}
-
-func stateForChain(chain []Block) (map[string]int64, map[string]uint64, error) {
-	balances := make(map[string]int64)
-	nonces := make(map[string]uint64)
+func stateForChain(chain []Block) (*State, error) {
+	state := newState()
 	for _, block := range chain[1:] {
 		for _, tx := range block.Transactions {
-			if err := applyTransaction(balances, nonces, tx); err != nil {
-				return nil, nil, err
+			if err := state.apply(tx, uint64(block.Height)); err != nil {
+				return nil, err
 			}
 		}
-		if err := credit(balances, block.Miner, blockReward); err != nil {
-			return nil, nil, err
-		}
+		state.credit(block.Miner, blockReward)
 	}
-	return balances, nonces, nil
+	return state, nil
 }
 
 func validPending(chain []Block, pool []Transaction) ([]Transaction, error) {
-	balances, nonces, err := stateForChain(chain)
+	state, err := stateForChain(chain)
 	if err != nil {
 		return nil, err
 	}
 	valid := make([]Transaction, 0, len(pool))
 	for _, tx := range pool {
-		if err := applyTransaction(balances, nonces, tx); err == nil {
+		if err := state.apply(tx, uint64(len(chain))); err == nil {
 			valid = append(valid, tx)
 		}
 	}

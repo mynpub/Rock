@@ -16,7 +16,7 @@ func TestVerifyTransaction(t *testing.T) {
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
 	}).PubKey().SerializeCompressed())
-	tx, err := signTransaction(key, from, to, 7, 1)
+	tx, err := signTransaction(key, Transaction{From: from, To: to, Amount: 7, Nonce: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,21 +39,21 @@ func TestApplyTransactionPreventsOverspendAndReplay(t *testing.T) {
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
 	}).PubKey().SerializeCompressed())
-	tx, err := signTransaction(key, from, to, 7, 1)
+	tx, err := signTransaction(key, Transaction{From: from, To: to, Amount: 7, Nonce: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	balances := map[string]int64{from: 6}
-	nonces := make(map[string]uint64)
-	if err := applyTransaction(balances, nonces, tx); err == nil {
+	state := newState()
+	state.credit(from, 6)
+	if err := state.apply(tx, 1); err == nil {
 		t.Fatal("overspend accepted")
 	}
-	balances[from] = 7
-	if err := applyTransaction(balances, nonces, tx); err != nil {
+	state.credit(from, 1)
+	if err := state.apply(tx, 1); err != nil {
 		t.Fatalf("valid spend rejected: %v", err)
 	}
-	if err := applyTransaction(balances, nonces, tx); err == nil {
+	if err := state.apply(tx, 1); err == nil {
 		t.Fatal("replayed transaction accepted")
 	}
 }
